@@ -13,7 +13,10 @@
 #
 # Запуск:  sudo bash tmdb-proxy-setup.sh
 #
-set -euo pipefail
+# НЕ используем `set -e`: в скрипте много идиом `условие && действие`, которые
+# легитимно возвращают не-ноль (нет netstat, нет nginx и т.п.) — с -e скрипт
+# молча умирал бы. Критичные операции проверяем явно (nginx -t, docker run).
+set -uo pipefail
 
 # ─────────────────────────────── оформление ────────────────────────────────
 if [[ -t 1 ]]; then
@@ -44,7 +47,6 @@ yesno() { # yesno "вопрос" "Y|N"  -> код 0=да
 }
 
 TS="$(date +%Y%m%d-%H%M%S)"
-trap 'err "Прервано (строка $LINENO). Изменений, кроме уже подтверждённых, не вносилось."' ERR
 
 # ─────────────────────────────── константы ─────────────────────────────────
 CONTAINER="tmdb-proxy"
@@ -60,7 +62,12 @@ OS_ID=""; PKG=""; HAVE_DOCKER=0; DOCKER_OK=0
 HAVE_NGINX_BIN=0; NGINX_RUNNING=0; NGINX_CONFD=0; NGINX_SITES=0
 SS=""
 
-detect_ss() { command -v ss >/dev/null 2>&1 && SS="ss"; command -v netstat >/dev/null 2>&1 && [[ -z "$SS" ]] && SS="netstat"; }
+detect_ss() {
+  if   command -v ss      >/dev/null 2>&1; then SS="ss"
+  elif command -v netstat >/dev/null 2>&1; then SS="netstat"
+  fi
+  return 0
+}
 
 port_busy() { # port_busy PORT -> 0 если занят
   local p="$1"
@@ -86,11 +93,13 @@ detect_os() {
   elif command -v yum     >/dev/null 2>&1; then PKG="yum"
   elif command -v apk     >/dev/null 2>&1; then PKG="apk"
   else PKG=""; fi
+  return 0
 }
 
 detect_docker() {
   command -v docker >/dev/null 2>&1 && HAVE_DOCKER=1 || return 0
   docker info >/dev/null 2>&1 && DOCKER_OK=1 || DOCKER_OK=0
+  return 0
 }
 
 detect_nginx() {
@@ -98,6 +107,7 @@ detect_nginx() {
   if pgrep -x nginx >/dev/null 2>&1; then NGINX_RUNNING=1; fi
   [[ -d /etc/nginx/conf.d ]] && NGINX_CONFD=1
   [[ -d /etc/nginx/sites-enabled ]] && NGINX_SITES=1
+  return 0
 }
 
 recon() {
@@ -207,7 +217,7 @@ deploy_docker() {
   hd "3) План (Docker)"
   say "  • каталог конфигов: ${C_B}$DOCKER_DIR${C_RST}"
   say "  • контейнер:        ${C_B}$CONTAINER${C_RST} (nginx:alpine, --restart unless-stopped)"
-  say "  • публикуем порт:   ${C_B}127.0.0.1? нет — 0.0.0.0:$port${C_RST} → :$([[ "$tls" == self ]] && echo 443 || echo 80) внутри"
+  say "  • публикуем порт:   ${C_B}0.0.0.0:$port${C_RST} → :$([[ "$tls" == self ]] && echo 443 || echo 80) (внутри контейнера)"
   say "  • существующие контейнеры/сервисы НЕ затрагиваются"
   echo
   yesno "Создать и запустить контейнер?" "Y" || { warn "Отменено пользователем."; exit 0; }
@@ -237,8 +247,11 @@ deploy_docker() {
   local mounts=(-v "$DOCKER_DIR/conf.d:/etc/nginx/conf.d:ro")
   [[ "$tls" == self ]] && mounts+=(-v "$DOCKER_DIR/certs:/etc/nginx/certs:ro")
 
-  docker run -d --name "$CONTAINER" --restart unless-stopped \
-    -p "${port}:${inner}" "${mounts[@]}" nginx:alpine >/dev/null
+  if ! docker run -d --name "$CONTAINER" --restart unless-stopped \
+        -p "${port}:${inner}" "${mounts[@]}" nginx:alpine >/dev/null; then
+    err "Не удалось запустить контейнер (см. вывод docker выше). Ничего чужого не тронуто."
+    exit 1
+  fi
   ok "Контейнер запущен"
   PROXY_SCHEME=$([[ "$tls" == self ]] && echo https || echo http)
 }
